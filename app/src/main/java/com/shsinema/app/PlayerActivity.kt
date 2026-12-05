@@ -1,24 +1,27 @@
 package com.shsinema.app
 
 import android.annotation.SuppressLint
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.view.Gravity
 import android.view.GestureDetector
+import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
-import androidx.lifecycle.Lifecycle
-import java.net.HttpURLConnection
-import java.net.URL
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
@@ -26,8 +29,12 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.Locale
 
 @UnstableApi
 class PlayerActivity : ComponentActivity() {
@@ -39,7 +46,7 @@ class PlayerActivity : ComponentActivity() {
         const val EXTRA_REFERER = "referer"
         private const val KEY_POS = "pos"
         private const val KEY_PLAY = "play"
-        private const val SEEK_MS = 10_000L // ileri/geri sarma süresi
+        private const val SEEK_MS = 10_000L
         private const val DEFAULT_UA =
             "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
     }
@@ -47,10 +54,23 @@ class PlayerActivity : ComponentActivity() {
     private var player: ExoPlayer? = null
     private lateinit var playerView: PlayerView
     private lateinit var seekLabel: TextView
+    private lateinit var titleView: TextView
     private val handler = Handler(Looper.getMainLooper())
-    private val hideLabel = Runnable { seekLabel.visibility = TextView.GONE }
+    private val hideLabel = Runnable { seekLabel.visibility = View.GONE }
+
+    // Birikmiş (henüz uygulanmamış) sarma: tuşa art arda basınca tek seferde uygulanır
+    private var pendingPos: Long? = null
+    private var pendingStart: Long? = null
+    private val applySeek = Runnable {
+        pendingPos?.let { player?.seekTo(it) }
+        pendingPos = null
+        pendingStart = null
+    }
+
     private var position = 0L
     private var playWhenReady = true
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -61,33 +81,54 @@ class PlayerActivity : ComponentActivity() {
             playWhenReady = it.getBoolean(KEY_PLAY, true)
         }
 
+        titleView = TextView(this).apply {
+            text = intent.getStringExtra(EXTRA_TITLE).orEmpty()
+            setTextColor(Color.WHITE)
+            textSize = 20f
+            typeface = Typeface.DEFAULT_BOLD
+            setShadowLayer(6f, 0f, 2f, Color.BLACK)
+            setPadding(dp(28), dp(20), dp(28), dp(8))
+            visibility = View.GONE
+        }
+
         playerView = PlayerView(this).apply {
-            setBackgroundColor(android.graphics.Color.BLACK)
+            setBackgroundColor(Color.BLACK)
             setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
             controllerShowTimeoutMs = 4000
-            // Kontrol çubuğunda geri / ileri sarma butonları
             setShowRewindButton(true)
             setShowFastForwardButton(true)
+            // Kanal gibi "sonraki / önceki" geçiş butonları yok
+            setShowNextButton(false)
+            setShowPreviousButton(false)
+            setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { vis ->
+                titleView.visibility = if (vis == View.VISIBLE) View.VISIBLE else View.GONE
+            })
             requestFocus()
         }
 
         seekLabel = TextView(this).apply {
-            setTextColor(android.graphics.Color.WHITE)
-            textSize = 28f
-            setBackgroundColor(0x99000000.toInt())
-            setPadding(40, 20, 40, 20)
-            visibility = TextView.GONE
+            setTextColor(Color.WHITE)
+            textSize = 26f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                setColor(0xB3000000.toInt())
+                cornerRadius = dp(24).toFloat()
+            }
+            setPadding(dp(32), dp(16), dp(32), dp(16))
+            visibility = View.GONE
         }
 
         setContentView(FrameLayout(this).apply {
             addView(playerView, FrameLayout.LayoutParams(-1, -1))
+            addView(titleView, FrameLayout.LayoutParams(-1, -2, Gravity.TOP or Gravity.START))
             addView(seekLabel, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
         })
 
-        // Çift dokunma: ekranın solu geri, sağı ileri sarar
+        // Dokunmatik: çift dokunma — sol yarı geri, sağ yarı ileri
         val detector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onDoubleTap(e: MotionEvent): Boolean {
-                if (e.x < playerView.width / 2f) seek(forward = false) else seek(forward = true)
+                seekBy(if (e.x < playerView.width / 2f) -SEEK_MS else SEEK_MS)
                 return true
             }
         })
@@ -100,25 +141,104 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
-    private fun seek(forward: Boolean) {
-        val p = player ?: return
-        if (forward) p.seekForward() else p.seekBack()
-        seekLabel.text = if (forward) "10 sn ⏩" else "⏪ 10 sn"
-        seekLabel.visibility = TextView.VISIBLE
+    /* ---------------------------- Sarma ---------------------------- */
+
+    private fun showLabel(text: String, durationMs: Long = 900) {
+        seekLabel.text = text
+        seekLabel.visibility = View.VISIBLE
         handler.removeCallbacks(hideLabel)
-        handler.postDelayed(hideLabel, 700)
+        handler.postDelayed(hideLabel, durationMs)
     }
 
-    // Kumanda (TV): kontroller gizliyken sol/sağ tuşu 10 sn geri/ileri sarar
+    private fun fmt(ms: Long): String {
+        val s = (ms / 1000).coerceAtLeast(0)
+        val h = s / 3600; val m = (s % 3600) / 60; val sec = s % 60
+        return if (h > 0) String.format(Locale.ROOT, "%d:%02d:%02d", h, m, sec)
+        else String.format(Locale.ROOT, "%02d:%02d", m, sec)
+    }
+
+    /** Kumanda tuşu basılı tutulunca sarma adımı büyür: 10 sn → 30 sn → 60 sn */
+    private fun stepFor(repeat: Int) = when {
+        repeat < 5 -> 10_000L
+        repeat < 15 -> 30_000L
+        else -> 60_000L
+    }
+
+    private fun seekBy(deltaMs: Long) {
+        val p = player ?: return
+        if (!p.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)) {
+            showLabel("Bu yayında sarma desteklenmiyor", 1500)
+            return
+        }
+        val dur = p.duration
+        val start = pendingStart ?: p.currentPosition.also { pendingStart = it }
+        val base = pendingPos ?: p.currentPosition
+        var target = base + deltaMs
+        target = if (dur != C.TIME_UNSET) target.coerceIn(0L, dur) else target.coerceAtLeast(0L)
+        pendingPos = target
+
+        val diffSec = (target - start) / 1000
+        val sign = if (diffSec >= 0) "+" else "−"
+        val arrow = if (deltaMs >= 0) "⏩" else "⏪"
+        val total = if (dur != C.TIME_UNSET) " / ${fmt(dur)}" else ""
+        showLabel("$arrow  $sign${kotlin.math.abs(diffSec)} sn\n${fmt(target)}$total", 1200)
+
+        if (!playerView.isControllerFullyVisible) playerView.showController()
+        handler.removeCallbacks(applySeek)
+        handler.postDelayed(applySeek, 400)
+    }
+
+    private fun togglePlay() {
+        val p = player ?: return
+        if (p.playWhenReady) {
+            p.pause(); showLabel("⏸  Duraklatıldı", 900)
+        } else {
+            p.play(); showLabel("▶  Oynatılıyor", 700)
+        }
+        playerView.showController()
+    }
+
+    // Kumanda (TV / TV box): her durumda sol-sağ = sarma, OK = oynat/duraklat
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.action == KeyEvent.ACTION_DOWN && !playerView.isControllerFullyVisible) {
-            when (event.keyCode) {
-                KeyEvent.KEYCODE_DPAD_LEFT -> { seek(forward = false); return true }
-                KeyEvent.KEYCODE_DPAD_RIGHT -> { seek(forward = true); return true }
+        val down = event.action == KeyEvent.ACTION_DOWN
+        when (event.keyCode) {
+            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                if (down) seekBy(-stepFor(event.repeatCount)); return true
+            }
+            KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                if (down) seekBy(stepFor(event.repeatCount)); return true
+            }
+            // Kanal +/- ve sayfa tuşları kanal değiştirmez; 1 dakika sarar
+            KeyEvent.KEYCODE_CHANNEL_DOWN, KeyEvent.KEYCODE_PAGE_DOWN -> {
+                if (down) seekBy(-60_000L); return true
+            }
+            KeyEvent.KEYCODE_CHANNEL_UP, KeyEvent.KEYCODE_PAGE_UP -> {
+                if (down) seekBy(60_000L); return true
+            }
+            KeyEvent.KEYCODE_MEDIA_NEXT, KeyEvent.KEYCODE_MEDIA_PREVIOUS -> return true
+            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
+            KeyEvent.KEYCODE_NUMPAD_ENTER, KeyEvent.KEYCODE_BUTTON_A,
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                if (down && event.repeatCount == 0) togglePlay(); return true
+            }
+            KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                if (down) { player?.play(); showLabel("▶  Oynatılıyor", 700) }; return true
+            }
+            KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                if (down) { player?.pause(); showLabel("⏸  Duraklatıldı", 900) }; return true
+            }
+            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
+                if (down && event.repeatCount == 0) {
+                    if (playerView.isControllerFullyVisible) playerView.hideController()
+                    else playerView.showController()
+                }
+                return true
             }
         }
         return super.dispatchKeyEvent(event)
     }
+
+    /* ------------------------ Yaşam döngüsü ------------------------ */
 
     override fun onStart() {
         super.onStart()
@@ -133,12 +253,19 @@ class PlayerActivity : ComponentActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         player?.let {
-            position = it.currentPosition
+            position = pendingPos ?: it.currentPosition
             playWhenReady = it.playWhenReady
         }
         outState.putLong(KEY_POS, position)
         outState.putBoolean(KEY_PLAY, playWhenReady)
     }
+
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        super.onDestroy()
+    }
+
+    /* --------------------------- Oynatıcı --------------------------- */
 
     private data class Sniff(val mime: String?, val isHtml: Boolean)
 
@@ -217,6 +344,8 @@ class PlayerActivity : ComponentActivity() {
             .setSeekBackIncrementMs(SEEK_MS)
             .setSeekForwardIncrementMs(SEEK_MS)
             .build()
+        // En yakın anahtar kareye atla: sarma çok daha hızlı ve akıcı olur
+        exo.setSeekParameters(SeekParameters.CLOSEST_SYNC)
 
         val mime = sniffedMime
             ?: if (url.contains(".m3u8", ignoreCase = true)) MimeTypes.APPLICATION_M3U8 else null
@@ -245,17 +374,15 @@ class PlayerActivity : ComponentActivity() {
     }
 
     private fun releasePlayer() {
+        handler.removeCallbacks(applySeek)
         player?.let {
-            position = it.currentPosition
+            position = pendingPos ?: it.currentPosition
             playWhenReady = it.playWhenReady
             it.release()
         }
+        pendingPos = null
+        pendingStart = null
         player = null
         playerView.player = null
-    }
-
-    override fun onDestroy() {
-        handler.removeCallbacks(hideLabel)
-        super.onDestroy()
     }
 }

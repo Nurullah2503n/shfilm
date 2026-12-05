@@ -9,13 +9,12 @@ object M3uParser {
 
     private val attrRegex = Regex("""([\w-]+)="([^"]*)"""")
 
-    fun fetch(url: String = CATALOG_URL): List<Movie> {
+    fun download(url: String = CATALOG_URL): String {
         val conn = URL(url).openConnection() as HttpURLConnection
         conn.connectTimeout = 15_000
         conn.readTimeout = 30_000
         try {
-            val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            return parse(text)
+            return conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
         } finally {
             conn.disconnect()
         }
@@ -30,7 +29,7 @@ object M3uParser {
         var ref: String? = null
 
         for (raw in text.lineSequence()) {
-            val line = raw.trim()
+            val line = raw.trim().trimStart('\uFEFF')
             when {
                 line.isEmpty() -> Unit
                 line.startsWith("#EXTINF", ignoreCase = true) -> {
@@ -51,8 +50,23 @@ object M3uParser {
                     ref = line.substringAfter('=').trim()
                 line.startsWith("#") -> Unit
                 else -> {
-                    if (title != null) {
-                        out += Movie(out.size, title!!.ifBlank { "Adsız" }, line, logo, group, ua, ref)
+                    val t = title
+                    if (t != null) {
+                        val rawTitle = t.ifBlank { "Adsız" }
+                        val (name, year, info) = parseTitle(rawTitle)
+                        out += Movie(
+                            id = out.size,
+                            title = rawTitle,
+                            displayTitle = name,
+                            year = year,
+                            info = info,
+                            searchKey = normalizeForSearch(rawTitle),
+                            url = line,
+                            logo = logo,
+                            group = group,
+                            userAgent = ua,
+                            referer = ref,
+                        )
                     }
                     title = null; logo = null; group = "Diğer"; ua = null; ref = null
                 }
